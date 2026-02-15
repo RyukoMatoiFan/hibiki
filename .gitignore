@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.eggs/
+*.egg
+
+# Virtual environment
+.venv/
+venv/
+
+# Models
+models/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Output files
+*.caption.txt
+*.caption.json
+*.caption.srt
+*.caption.csv
+*.transcript.txt
+*.transcript.json
+*.transcript.srt
+*.transcript.csv
+
+# Claude
+.claude/

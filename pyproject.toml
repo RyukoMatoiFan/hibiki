@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hibiki"
+version = "0.2.0"
+description = "CLI tool for captioning and transcribing audio files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Hibiki Team"}
+]
+dependencies = [
+    "click",
+    "rich",
+    "transformers>=4.57.6,<5.0",
+    "accelerate",
+    "torch",
+    "torchvision",
+    "soundfile",
+    "mutagen",
+    "qwen-omni-utils",
+    "huggingface_hub",
+    "bitsandbytes",
+]
+
+[project.scripts]
+hibiki = "hibiki.cli:cli"
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hibiki*"]
