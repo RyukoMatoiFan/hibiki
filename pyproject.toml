@@ -23,16 +23,19 @@ dependencies = [
     "mutagen",
     "qwen-omni-utils",
     "huggingface_hub",
-    "bitsandbytes",
 ]
 
 [project.scripts]
 hibiki = "hibiki.cli:cli"
 
 [project.optional-dependencies]
+quant = ["bitsandbytes"]
 dev = [
     "pytest",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -1,36 +1,39 @@
 """Simple TUI for Hibiki using rich prompts"""
 
+import os
 from pathlib import Path
 
 from rich.console import Console
-from rich.panel import Panel
+from rich.markup import escape
 from rich.prompt import Prompt, Confirm
 from rich.table import Table
 
 from hibiki import __version__
-from hibiki.cli import cli as cli_main
+from hibiki.cli import cli
+from hibiki.providers.acestep import DEFAULT_REPOS
 
 console = Console()
 
 
 def show_banner():
     """Display welcome banner."""
-    banner = f"""
-[bold cyan]╔═══════════════════════════════════╗
-║          Hibiki v{__version__}          ║
-║   Audio Captioning & Transcription   ║
-╚═══════════════════════════════════╝[/bold cyan]
-"""
-    console.print(banner)
+    console.rule(f"[bold cyan]Hibiki v{__version__} · Audio Captioning & Transcription[/bold cyan]")
+
+
+def _unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
 
 
 def get_input_path() -> str:
     """Prompt for input path."""
     while True:
-        path = Prompt.ask("\n[bold]Input path[/bold] (file or folder)")
+        path = _unquote(Prompt.ask("\n[bold]Input path[/bold] (file or folder)"))
         if Path(path).exists():
             return path
-        console.print(f"[red]Path does not exist:[/red] {path}")
+        console.print(f"[red]Path does not exist:[/red] {escape(path)}")
 
 
 def get_mode() -> tuple[bool, bool]:
@@ -55,45 +58,34 @@ def get_mode() -> tuple[bool, bool]:
 def get_format() -> str:
     """Prompt for output format."""
     console.print("\n[bold]Output format:[/bold]")
-    formats = {"1": "txt", "2": "json", "3": "srt", "4": "csv"}
+    formats = {"1": "txt", "2": "json", "3": "srt", "4": "csv", "5": "jsonl"}
 
     table = Table(show_header=False, box=None)
     table.add_row("1.", "TXT (plain text)")
     table.add_row("2.", "JSON (with metadata)")
     table.add_row("3.", "SRT (subtitle format)")
     table.add_row("4.", "CSV (spreadsheet)")
+    table.add_row("5.", "JSONL (dataset)")
     console.print(table)
-
-    choice = Prompt.ask("Select format", choices=["1", "2", "3", "4"], default="1")
+    choice = Prompt.ask("Select format", choices=list(formats), default="1")
     return formats[choice]
 
 
-def get_model() -> str | None:
-    """Prompt for model selection."""
-    console.print("\n[bold]Model:[/bold]")
+def _defaults(caption, transcribe):
+    return ", ".join(DEFAULT_REPOS[key] for key, enabled in
+                     (("caption", caption), ("transcribe", transcribe)) if enabled)
 
-    models = {
-        "1": ("ACE-Step Captioner", "ACE-Step/acestep-captioner"),
-    }
 
-    table = Table(show_header=False, box=None)
-    table.add_row("1.", "ACE-Step Captioner (Qwen2.5-Omni) [dim]— default[/dim]")
-    console.print(table)
-
-    choices = list(models.keys())
-    choice = Prompt.ask("Select model", choices=choices, default="1")
-
-    _, repo = models[choice]
-    # Return None for default so CLI uses built-in defaults
-    if repo == "ACE-Step/acestep-captioner":
-        return None
-    return repo
+def get_model(caption=True, transcribe=False) -> str | None:
+    defaults = _defaults(caption, transcribe)
+    console.print(f"Default models — {defaults}")
+    return _unquote(Prompt.ask("Custom HF repo or local path (Enter for defaults)", default="")) or None
 
 
 def get_output_dir() -> str | None:
     """Prompt for output directory."""
     if Confirm.ask("\n[bold]Custom output directory?[/bold]", default=False):
-        return Prompt.ask("Output directory path")
+        return _unquote(Prompt.ask("Output directory path")) or None
     return None
 
 
@@ -103,7 +95,7 @@ def get_options() -> dict:
 
     recursive = Confirm.ask("Scan subdirectories?", default=True)
     overwrite = Confirm.ask("Overwrite existing files?", default=False)
-    quantize = Confirm.ask("4-bit quantization (faster, less VRAM)?", default=True)
+    quantize = Confirm.ask("4-bit NF4 quantization (lower VRAM, requires CUDA)?", default=False)
 
     return {
         "recursive": recursive,
@@ -120,7 +112,7 @@ def run_tui():
     # Gather inputs
     input_path = get_input_path()
     caption, transcribe = get_mode()
-    model = get_model()
+    model = get_model(caption, transcribe)
     fmt = get_format()
     output_dir = get_output_dir()
     options = get_options()
@@ -155,11 +147,11 @@ def run_tui():
     console.print("\n" + "="*50)
     console.print("[bold green]Ready to process![/bold green]")
     summary = Table(show_header=False, box=None, padding=(0, 2))
-    summary.add_row("Input:", input_path)
-    summary.add_row("Model:", model or "ACE-Step Captioner (default)")
+    summary.add_row("Input:", escape(input_path))
+    summary.add_row("Model:", escape(model or _defaults(caption, transcribe)))
     summary.add_row("Mode:", "Caption" if caption and not transcribe else "Transcribe" if transcribe and not caption else "Both")
     summary.add_row("Format:", fmt)
-    summary.add_row("Output:", output_dir or "Same as audio files")
+    summary.add_row("Output:", escape(output_dir or "Same as audio files"))
     summary.add_row("Recursive:", "Yes" if options["recursive"] else "No")
     summary.add_row("Overwrite:", "Yes" if options["overwrite"] else "No")
     summary.add_row("Quantize:", "4-bit (bnb)" if options["quantize"] else "No")
@@ -170,17 +162,20 @@ def run_tui():
         console.print("[yellow]Cancelled.[/yellow]")
         return
 
-    # Run CLI
-    import sys
-    sys.argv = ["hibiki"] + args
-
     try:
-        cli_main(standalone_mode=False)
-    except SystemExit:
-        pass
-
-    console.print("\n[bold green]Done![/bold green]")
-    input("\nPress Enter to exit...")
+        cli.main(args=args, standalone_mode=False)
+    except SystemExit as exc:
+        if exc.code:
+            console.print("[red]Processing failed.[/red]")
+            raise
+    except Exception as exc:
+        console.print(f"[red]Error[/red] {escape(str(exc))}")
+        raise SystemExit(1) from exc
+    else:
+        console.print("[bold green]Done![/bold green]")
+    finally:
+        if os.getenv("HIBIKI_NO_PAUSE") != "1":
+            input("\nPress Enter to exit...")
 
 
 if __name__ == "__main__":

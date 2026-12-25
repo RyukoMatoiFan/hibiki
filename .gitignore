@@ -34,3 +34,8 @@ Thumbs.db
 
 # Claude
 .claude/
+
+/.private/
+/.pytest_cache/
+*.caption.jsonl
+*.transcript.jsonl

@@ -1,123 +1,169 @@
-"""Multi-format caption/transcript export"""
+"""Atomic per-track exports and dataset manifests."""
 
 import csv
 import json
+import os
+import re
+import tempfile
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from hibiki.services.audio import SUPPORTED_EXTENSIONS
 
-MODE_LABELS = {
-    "caption": "caption",
-    "transcribe": "transcript",
-}
-
-
-def _output_path_for(
-    audio_path: Path,
-    mode: str,
-    fmt: str,
-    output_dir: Path | None = None,
-) -> Path:
-    """Build the output file path.
-
-    Args:
-        audio_path: Source audio file.
-        mode: "caption" or "transcribe".
-        fmt: Output format extension (txt, json, srt, csv).
-        output_dir: Optional override directory. If None, uses audio_path's parent.
-
-    Returns:
-        Path like ``song.caption.txt`` or ``out/song.transcript.json``.
-    """
-    stem = audio_path.stem
-    label = MODE_LABELS.get(mode, mode)
-    filename = f"{stem}.{label}.{fmt}"
-
-    if output_dir is not None:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        return output_dir / filename
-    return audio_path.parent / filename
+MODE_LABELS = {"caption": "caption", "transcribe": "transcript"}
+FIELDS = ("file", "mode", "model", "duration", "sample_rate", "channels", "format",
+          "metadata", "text", "languages", "sections", "lyrics", "audio_file",
+          "title", "artist", "album")
 
 
-def export(
-    text: str,
-    audio_path: Path,
-    mode: str,
-    fmt: str = "txt",
-    output_dir: Path | None = None,
-    metadata: dict | None = None,
-) -> Path:
-    """Export generated text to a file.
+def _stems(parent):
+    files = sorted(p for p in parent.iterdir()
+                   if p.suffix.lower() in SUPPORTED_EXTENSIONS and p.is_file())
+    counts = Counter(p.stem.casefold() for p in files)
+    reserved = set(counts)
+    names = {}
+    for path in files:
+        stem = path.stem
+        if counts[stem.casefold()] > 1:
+            stem += "_" + path.suffix[1:].lower()
+            while stem.casefold() in reserved:
+                stem += "_"
+            reserved.add(stem.casefold())
+        names[path] = stem
+    return names
 
-    Args:
-        text: The caption or transcript text.
-        audio_path: Source audio file path.
-        mode: "caption" or "transcript".
-        fmt: Output format — txt, json, srt, csv.
-        output_dir: Optional output directory override.
-        metadata: Optional audio metadata dict.
 
-    Returns:
-        Path to the written file.
-    """
-    out = _output_path_for(audio_path, mode, fmt, output_dir)
+def _output_path_for(audio_path: Path, mode: str, fmt: str, output_dir=None,
+                     input_root=None, cache=None) -> Path:
+    parent = audio_path.parent
+    if cache is None:
+        cache = {}
+    if parent not in cache:
+        cache[parent] = _stems(parent)
+    stem = cache[parent].get(audio_path, audio_path.stem)
+    folder = output_dir or parent
+    if output_dir and input_root:
+        folder /= parent.relative_to(input_root)
+    return folder / f"{stem}.{MODE_LABELS[mode]}.{fmt}"
 
-    if fmt == "txt":
-        _export_txt(out, text)
-    elif fmt == "json":
-        _export_json(out, text, audio_path, metadata)
-    elif fmt == "srt":
-        _export_srt(out, text, metadata)
-    elif fmt == "csv":
-        _export_csv(out, text, audio_path, metadata)
 
+@contextmanager
+def _atomic(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                         dir=path.parent, delete=False)
+    try:
+        with stream:
+            yield stream
+        os.replace(stream.name, path)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def _structured(text):
+    result = {}
+    parts = re.split(r"(?im)^#[ \t]*(languages|lyrics|segment \d+)\b[ \t]*:?[ \t]*", text)
+    languages, lyrics = [], []
+    for header, body in zip(parts[1::2], parts[2::2]):
+        if header.lower() == "languages":
+            languages.extend(s.strip(" \t-*") for s in re.split(r"[,;\n]+", body.strip()) if s.strip())
+        elif header.lower() == "lyrics":
+            lyrics.append(body.strip())
+    if languages:
+        result["languages"] = list(dict.fromkeys(languages))
+    if lyrics:
+        result["lyrics"] = "\n\n".join(lyrics)
+    blocks = re.split(r"(?m)^[ \t]*\[([^\]\n]+)\]", result.get("lyrics", text))
+    if len(blocks) > 1:
+        result["sections"] = [{"name": name, "text": body.strip()}
+                              for name, body in zip(blocks[1::2], blocks[2::2])]
+    return result
+
+
+def make_record(text, path, mode, model, metadata):
+    row = dict(file=str(path.resolve()), audio_file=path.name, audio_path=str(path),
+               mode=mode, model=model, text=text, metadata=metadata,
+               generated_at=datetime.now().isoformat())
+    for field in ("duration", "sample_rate", "channels", "title", "artist", "album"):
+        row[field] = metadata.get(field)
+    row["format"] = metadata.get("format") or path.suffix[1:].lower()
+    if mode == "transcribe":
+        row.update(_structured(text))
+    return row
+
+
+def write_records(path, rows):
+    with _atomic(path) as stream:
+        if path.suffix.lower() == ".csv":
+            writer = csv.DictWriter(stream, fieldnames=FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v
+                                 for k, v in row.items()})
+        else:
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_manifest(path):
+    if not path or not path.exists():
+        return {}
+    with path.open(encoding="utf-8", newline="") as stream:
+        if path.suffix.lower() == ".csv":
+            rows = csv.DictReader(stream)
+            if rows.fieldnames and not {"file", "mode", "text"}.issubset(rows.fieldnames):
+                raise ValueError(f"Unrecognized manifest columns in {path}")
+        else:
+            rows = (json.loads(line) for line in stream if line.strip())
+        return {(row["file"], row["mode"]): row for row in rows}
+
+
+def recover_record(path, fmt, audio_path, mode):
+    """Rebuild missing manifest entries without attributing old text to a new model."""
+    from hibiki.services.audio import get_metadata
+
+    model = None
+    with path.open(encoding="utf-8", newline="") as stream:
+        if fmt == "csv":
+            row = next(csv.DictReader(stream))
+            text, model = row["text"], row.get("model")
+        elif fmt in ("json", "jsonl"):
+            row = json.load(stream)
+            text, model = row["text"], row.get("model")
+        else:
+            text = stream.read()
+            if fmt == "srt":
+                text = "\n".join(text.splitlines()[2:]).strip()
+    return make_record(text, audio_path, mode, model, get_metadata(audio_path))
+
+
+def _subtitle(text, duration):
+    milliseconds = max(1, round((duration or 5) * 1000))
+    seconds, ms = divmod(milliseconds, 1000)
+    minutes, s = divmod(seconds, 60)
+    h, m = divmod(minutes, 60)
+    body = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+    if not body:
+        raise ValueError("Empty subtitle")
+    return f"1\n00:00:00,000 --> {h:02d}:{m:02d}:{s:02d},{ms:03d}\n{body}\n\n"
+
+
+def export(text: str, audio_path: Path, mode: str, fmt="txt", output_dir=None,
+           metadata=None, model=None, input_root=None, *, target=None, record=None) -> Path:
+    out = target or _output_path_for(audio_path, mode, fmt, output_dir, input_root)
+    row = record or make_record(text, audio_path, mode, model, metadata or {})
+    if fmt in ("csv", "jsonl"):
+        write_records(out, [row])
+    else:
+        with _atomic(out) as stream:
+            if fmt == "txt":
+                stream.write(text)
+            elif fmt == "json":
+                json.dump(row, stream, indent=2, ensure_ascii=False)
+            elif fmt == "srt":
+                stream.write(_subtitle(text, row["duration"]))
+            else:
+                raise ValueError(f"Unknown format {fmt}")
     return out
-
-
-def _export_txt(out: Path, text: str) -> None:
-    out.write_text(text, encoding="utf-8")
-
-
-def _export_json(out: Path, text: str, audio_path: Path, metadata: dict | None) -> None:
-    data = {
-        "audio_file": audio_path.name,
-        "audio_path": str(audio_path),
-        "text": text,
-        "generated_at": datetime.now().isoformat(),
-    }
-    if metadata:
-        data["metadata"] = metadata
-
-    out.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def _export_srt(out: Path, text: str, metadata: dict | None) -> None:
-    duration = (metadata or {}).get("duration") or 5.0
-
-    def fmt_time(seconds: float) -> str:
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = int(seconds % 60)
-        ms = int((seconds % 1) * 1000)
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-    srt = f"1\n{fmt_time(0)} --> {fmt_time(duration)}\n{text}\n"
-    out.write_text(srt, encoding="utf-8")
-
-
-def _export_csv(out: Path, text: str, audio_path: Path, metadata: dict | None) -> None:
-    file_exists = out.exists()
-    meta = metadata or {}
-
-    with open(out, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["audio_file", "text", "duration", "title", "artist", "album"])
-        writer.writerow([
-            audio_path.name,
-            text,
-            meta.get("duration", ""),
-            meta.get("title", ""),
-            meta.get("artist", ""),
-            meta.get("album", ""),
-        ])

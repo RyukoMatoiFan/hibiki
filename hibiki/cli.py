@@ -5,18 +5,20 @@ from pathlib import Path
 
 import click
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
+from rich.markup import escape
 from rich.table import Table
 
 from hibiki import __version__
-from hibiki.providers.acestep import ACEStepProvider
-from hibiki.services.audio import get_metadata, format_duration
-from hibiki.services.exporter import export, MODE_LABELS
+from hibiki.providers.acestep import ACEStepProvider, DEFAULT_REPOS, clear_cuda_cache
+from hibiki.services.audio import audio_chunks, get_metadata, require_decoder
+from hibiki.services.exporter import (
+    _output_path_for, export, make_record, read_manifest, recover_record, write_records,
+)
 from hibiki.services.scanner import scan_for_audio
 
 console = Console()
 
-VALID_FORMATS = ("txt", "json", "srt", "csv")
+VALID_FORMATS = ("txt", "json", "jsonl", "srt", "csv")
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
@@ -25,162 +27,124 @@ VALID_FORMATS = ("txt", "json", "srt", "csv")
 @click.option("-t", "--transcribe", is_flag=True, default=False, help="Run transcriber (lyrics + structure).")
 @click.option("-r", "--recursive/--no-recursive", default=True, show_default=True, help="Scan subdirectories.")
 @click.option("-f", "--format", "fmt", type=click.Choice(VALID_FORMATS, case_sensitive=False), default="txt", show_default=True, help="Output format.")
-@click.option("-o", "--output", "output_dir", type=click.Path(), default=None, help="Output directory (default: same as audio).")
+@click.option("-o", "--output", "output_dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Output directory (default: same as audio).")
 @click.option("--overwrite", is_flag=True, default=False, help="Overwrite existing output files.")
 @click.option("-m", "--model", "model_override", default=None, help="Custom HF model repo or local path.")
 @click.option("-p", "--prompt", "prompt_override", default=None, help="Custom prompt template.")
-@click.option("--max-tokens", type=int, default=512, show_default=True, help="Max generation tokens.")
-@click.option("-q", "--quantize", is_flag=True, default=False, help="Load model in 4-bit (bnb) for faster inference and lower VRAM.")
+@click.option("--max-tokens", type=click.IntRange(min=1), default=512, show_default=True, help="Max generation tokens.")
+@click.option("-q", "--quantize", is_flag=True, default=False, help="Load model in 4-bit (bnb) for lower VRAM.")
+@click.option("--device", type=click.Choice(["auto", "cuda", "cpu"]), default="auto")
+@click.option("--dtype", type=click.Choice(["auto", "bfloat16", "float16", "float32"]), default="auto")
+@click.option("--attn-implementation", type=click.Choice(["auto", "sdpa", "flash_attention_2", "eager"]), default="auto")
+@click.option("--models-dir", envvar="HIBIKI_MODELS_DIR", type=click.Path(file_okay=False, path_type=Path))
+@click.option("--chunk-seconds", type=click.IntRange(min=0), default=300, show_default=True, help="Window length, 0 disables splitting.")
+@click.option("--chunk-overlap", type=click.IntRange(min=0), default=10, show_default=True, help="Overlap in seconds.")
+@click.option("--manifest", type=click.Path(dir_okay=False, path_type=Path), help="Combined .jsonl or .csv dataset.")
+@click.option("--dry-run", is_flag=True, help="Show planned outputs without loading models.")
 @click.version_option(__version__, prog_name="hibiki")
-def cli(
-    input_path: str,
-    caption: bool,
-    transcribe: bool,
-    recursive: bool,
-    fmt: str,
-    output_dir: str | None,
-    overwrite: bool,
-    model_override: str | None,
-    prompt_override: str | None,
-    max_tokens: int,
-    quantize: bool,
-) -> None:
+def cli(input_path, caption, transcribe, recursive, fmt, output_dir, overwrite,
+        chunk_seconds, chunk_overlap, manifest, dry_run, **options):
     """Hibiki — caption and transcribe audio files using ACE-Step models."""
-
-    if not caption and not transcribe:
+    modes = [name for name, enabled in (("caption", caption), ("transcribe", transcribe)) if enabled]
+    if not modes:
         raise click.UsageError("At least one of --caption / --transcribe is required.")
+    if chunk_seconds and chunk_overlap >= chunk_seconds:
+        raise click.UsageError("--chunk-overlap must be smaller than --chunk-seconds")
+    if manifest and manifest.suffix.lower() not in (".csv", ".jsonl"):
+        raise click.UsageError("--manifest requires a .csv or .jsonl path")
 
-    input_path_obj = Path(input_path)
-    output_dir_obj = Path(output_dir) if output_dir else None
+    source = Path(input_path)
+    root = source if source.is_dir() else None
+    try:
+        files = scan_for_audio(source, recursive)
+        cache = {}
+        plans = {mode: [(p, _output_path_for(p, mode, fmt, output_dir, root, cache))
+                        for p in files] for mode in modes}
+        if manifest and any(out.resolve() == manifest.resolve()
+                            for plan in plans.values() for _, out in plan):
+            raise click.UsageError("Manifest path conflicts with per-track output")
+        if not files:
+            raise click.ClickException("No audio files found.")
+        if dry_run:
+            for plan in plans.values():
+                for path, out in plan:
+                    action = "skip" if out.is_file() and not overwrite else "process"
+                    console.print(escape(f"{action} {path} -> {out.resolve()}"), soft_wrap=True)
+            return
+        rows = read_manifest(manifest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
-    # --- Scan for audio files ---
-    console.print(f"\n[bold]Scanning[/bold] {input_path_obj} …")
-    files = scan_for_audio(input_path_obj, recursive=recursive)
+    results = {}
+    provider = None
+    try:
+        for mode, plan in plans.items():
+            model = options["model_override"] or DEFAULT_REPOS[mode]
+            if provider is not None:
+                provider.set_mode(mode)
+            processed = skipped = failed = 0
+            start = time.monotonic()
+            for index, (path, out) in enumerate(plan, 1):
+                key = (str(path.resolve()), mode)
+                skip = out.is_file() and not overwrite
+                if skip and (not manifest or key in rows):
+                    skipped += 1
+                    continue
+                console.print(escape(f"{mode} {index}/{len(plan)} {path}"))
+                try:
+                    if skip:
+                        row = recover_record(out, fmt, path, mode)
+                        skipped += 1
+                    else:
+                        require_decoder(path)
+                        metadata = get_metadata(path)
+                        if provider is None:
+                            provider = ACEStepProvider(mode=mode, **options)
+                            try:
+                                provider.ensure_model()
+                                provider.load()
+                            except Exception as exc:
+                                raise click.ClickException(str(exc)) from exc
+                        text = _run_track(provider, path, chunk_seconds, chunk_overlap, metadata)
+                        row = make_record(text, path, mode, model, metadata)
+                        export(text, path, mode, fmt, target=out, record=row)
+                        processed += 1
+                    if manifest:
+                        rows[key] = row
+                except click.ClickException:
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    console.print(f"[red]Error[/red] {escape(str(path))} {escape(str(exc))}")
+                finally:
+                    if provider is not None and not skip:
+                        clear_cuda_cache()
+            results[mode] = dict(processed=processed, skipped=skipped, failed=failed,
+                                 time=time.monotonic() - start)
+            if provider is not None and not options["model_override"]:
+                provider.unload()
+                provider = None
+    finally:
+        if provider is not None:
+            provider.unload()
+        if manifest and rows:
+            try:
+                write_records(manifest, rows.values())
+            except OSError as exc:
+                raise click.ClickException(str(exc)) from exc
 
-    if not files:
-        console.print("[red]No audio files found.[/red]")
+    _print_summary(results)
+    if any(stats["failed"] for stats in results.values()):
         raise SystemExit(1)
 
-    console.print(f"Found [cyan]{len(files)}[/cyan] audio file(s).\n")
 
-    # --- Run modes sequentially ---
-    modes: list[str] = []
-    if caption:
-        modes.append("caption")
-    if transcribe:
-        modes.append("transcribe")
-
-    all_results: dict[str, dict] = {}  # mode -> {processed, skipped, failed, time}
-
-    for mode in modes:
-        results = _run_mode(
-            mode=mode,
-            files=files,
-            fmt=fmt,
-            output_dir=output_dir_obj,
-            overwrite=overwrite,
-            model_override=model_override,
-            prompt_override=prompt_override,
-            max_tokens=max_tokens,
-            quantize=quantize,
+def _run_track(provider, path, seconds, overlap, metadata):
+    with audio_chunks(path, seconds, overlap, metadata) as chunks:
+        if len(chunks) == 1:
+            return provider.run(chunks[0])
+        return "\n\n".join(
+            f"# Segment {i}\n{provider.run(chunk)}" for i, chunk in enumerate(chunks, 1)
         )
-        all_results[mode] = results
-
-    # --- Summary table ---
-    _print_summary(all_results)
-
-
-def _run_mode(
-    mode: str,
-    files: list[Path],
-    fmt: str,
-    output_dir: Path | None,
-    overwrite: bool,
-    model_override: str | None,
-    prompt_override: str | None,
-    max_tokens: int,
-    quantize: bool = False,
-) -> dict:
-    """Run a single mode (caption or transcribe) across all files."""
-    label = "Captioning" if mode == "caption" else "Transcribing"
-    console.rule(f"[bold blue]{label}[/bold blue]")
-
-    provider = ACEStepProvider(
-        mode=mode,
-        model_override=model_override,
-        prompt_override=prompt_override,
-        max_tokens=max_tokens,
-        quantize=quantize,
-    )
-
-    # Ensure model is downloaded
-    provider.ensure_model()
-
-    # Load model
-    console.print(f"[yellow]Loading model…[/yellow]")
-    t0 = time.time()
-    provider.load()
-    load_time = time.time() - t0
-    console.print(f"[green]Model loaded[/green] in {load_time:.1f}s\n")
-
-    processed = 0
-    skipped = 0
-    failed = 0
-    start = time.time()
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TextColumn("[cyan]{task.completed}/{task.total}[/cyan]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
-        task = progress.add_task(label, total=len(files))
-
-        for audio_path in files:
-            progress.update(task, description=f"{label} [dim]{audio_path.name}[/dim]")
-
-            # Check if output already exists
-            out_stem = audio_path.stem
-            out_label = MODE_LABELS.get(mode, mode)
-            out_name = f"{out_stem}.{out_label}.{fmt}"
-            if output_dir is not None:
-                out_file = output_dir / out_name
-            else:
-                out_file = audio_path.parent / out_name
-
-            if out_file.exists() and not overwrite:
-                skipped += 1
-                progress.advance(task)
-                continue
-
-            try:
-                text = provider.run(audio_path)
-                metadata = get_metadata(audio_path)
-                export(
-                    text=text,
-                    audio_path=audio_path,
-                    mode=mode,
-                    fmt=fmt,
-                    output_dir=output_dir,
-                    metadata=metadata,
-                )
-                processed += 1
-            except Exception as exc:
-                failed += 1
-                console.print(f"  [red]Error[/red] {audio_path.name}: {exc}")
-
-            progress.advance(task)
-
-    elapsed = time.time() - start
-
-    # Unload model
-    console.print(f"[yellow]Unloading model…[/yellow]")
-    provider.unload()
-    console.print()
-
-    return {"processed": processed, "skipped": skipped, "failed": failed, "time": elapsed}
 
 
 def _print_summary(results: dict[str, dict]) -> None:

@@ -1,48 +1,32 @@
 @echo off
-cd /d "%~dp0"
-
-echo ====================================
-echo Hibiki Launcher
-echo ====================================
-echo.
-
-REM Check if venv exists
-if not exist ".venv\" (
-    echo [*] Creating virtual environment...
-    python -m venv .venv
-    if errorlevel 1 (
-        echo [ERROR] Failed to create venv. Make sure Python 3.10+ is installed.
-        pause
-        exit /b 1
-    )
-    echo [OK] Virtual environment created.
-    echo.
-)
-
-REM Activate venv
-echo [*] Activating virtual environment...
-call .venv\Scripts\activate.bat
-
-REM Upgrade pip
-echo [*] Upgrading pip...
-python -m pip install --upgrade pip --quiet
-
-REM Install/update dependencies
-echo [*] Installing dependencies...
-pip install -e .
+setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
+set "PY=%~dp0.venv\Scripts\python.exe"
+if exist "%PY%" goto check
+python -c "import sys; sys.exit(sys.version_info < (3,10))" >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Failed to install dependencies.
-    pause
-    exit /b 1
+    echo Install Python 3.10+ and check PATH and Microsoft Store aliases.
+    goto failure
 )
-echo [OK] Dependencies installed.
-echo.
+python -m venv "%~dp0.venv" || goto failure
 
-REM Run TUI
-echo [*] Starting Hibiki TUI...
-echo ====================================
-echo.
-python -m hibiki.tui
+:check
+"%PY%" -c "from importlib.metadata import version; version('hibiki')" >nul 2>&1
+if errorlevel 1 "%PY%" -m pip install -e "%~dp0." || goto failure
+"%PY%" -c "import torch; print('Warning - CPU-only PyTorch installed.') if not torch.version.cuda else None" || goto failure
+if "%~1"=="" goto interactive
+"%PY%" -m hibiki %*
+exit /b %errorlevel%
 
-echo.
+:interactive
+set "HIBIKI_NO_PAUSE=1"
+"%PY%" -m hibiki.tui
+set "result=%errorlevel%"
 pause
+exit /b %result%
+
+:failure
+echo Hibiki setup failed. Check Python and the virtual environment.
+if "%~1"=="" pause
+exit /b 1
